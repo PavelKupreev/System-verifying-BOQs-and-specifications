@@ -11,8 +11,14 @@ import zipfile
 from pathlib import Path
 
 import pdfplumber
+from table_schema import layout, schema_records
 
 SETTINGS = {"snap_tolerance": 1, "join_tolerance": 2}
+
+
+def page_count(data):
+    with pdfplumber.open(io.BytesIO(data)) as document:
+        return len(document.pages)
 
 
 def compact(value):
@@ -25,7 +31,7 @@ def number(value):
 
 
 def split_elements(text):
-    matches = list(re.finditer(r"(?m)^\s*(\d{1,2})[.)]\s+", text or ""))
+    matches = list(re.finditer(r"(?m)^\s*(\d{1,2})[.)]\s*(?=[^\d\s])", text or ""))
     elements = []
     for i, match in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
@@ -74,15 +80,23 @@ def extract_pdf(data: bytes, filename="document.pdf", page_numbers=None, region=
             # Reading order: columns on this landscape sheet have a shared top.
             found.sort(key=lambda t: (round(t.bbox[1]/10), t.bbox[0]))
             extracted = [(t, t.extract(x_tolerance=2, y_tolerance=3)) for t in found]
+            def order(pair):
+                t,rows=pair; schema=layout(rows)
+                cells=[c for c in t.rows[schema['header']].cells if c] if schema else []
+                return (round((cells[0][1] if cells else t.bbox[1])/50),min(c[0] for c in cells) if cells else t.bbox[0])
+            extracted.sort(key=order)
+            context={}
             recognized_boxes = [t.bbox for t, rows in extracted if rows and
                                 re.search(r"экспликация|ведомость|спецификация|перечень",
                                           compact(" ".join(v or "" for v in rows[0])), re.I)]
             for table, raw in extracted:
                 title = compact(" ".join(v or "" for v in raw[0])) if raw else ""
+                titles=[compact(v) for v in raw[0] if v and re.search(r'экспликация|ведомость|спецификация|перечень',v,re.I) and len(v)<250]
+                if titles:title=re.sub(r'^\d+\s+','',min(titles,key=len))
                 known = re.search(r"экспликация|ведомость|спецификация|перечень", title, re.I)
-                if not known and not region:
+                if not known and not layout(raw) and not region:
                     continue  # drawing grids and title block
-                if not known and any(b[0]-2 <= table.bbox[0] and b[1]-2 <= table.bbox[1]
+                if not known and not layout(raw) and any(b[0]-2 <= table.bbox[0] and b[1]-2 <= table.bbox[1]
                                      and b[2]+2 >= table.bbox[2] and b[3]+2 >= table.bbox[3]
                                      for b in recognized_boxes):
                     continue  # stair/floor diagrams inside a recognized parent table
@@ -94,9 +108,28 @@ def extract_pdf(data: bytes, filename="document.pdf", page_numbers=None, region=
                 info = {"id": tid, "page": n, "title": title or "Таблица из выделенной области",
                         "bbox": list(table.bbox), "normalized_bbox": normalize_bbox(table.bbox,page),
                         "rows": raw, "kind": "raw", "warnings": []}
+                info['row_boxes']=[[min(c[0] for c in row.cells if c),min(c[1] for c in row.cells if c),
+                                    max(c[2] for c in row.cells if c),max(c[3] for c in row.cells if c)] for row in table.rows]
                 result["tables"].append(info)
                 if header_index is None:
-                    info["warnings"].append("Общая таблица: проверьте границы и объединённые ячейки перед использованием")
+                    schema=layout(raw)
+                    if schema:
+                        columns=[schema[k] for k in ('mark','name','note','designation','unit') if schema[k] is not None]+list(schema['measures'])
+                        headers=[table.rows[schema['header']].cells[c] for c in columns if table.rows[schema['header']].cells[c]]
+                        left=min(c[0] for c in headers);right=max(c[2] for c in headers)
+                        boxes=[]
+                        for row in table.rows:
+                            cells=[row.cells[c] for c in columns if c<len(row.cells) and row.cells[c] and row.cells[c][0]>=left-2 and row.cells[c][2]<=right+2]
+                            boxes.append([left,min(c[1] for c in cells),right,max(c[3] for c in cells)] if cells else None)
+                        records=schema_records(info,boxes,lambda b:normalize_bbox(b,page),context)
+                        result['records'].extend(records)
+                        used=[b for b in boxes[schema['header']:] if b]
+                        if used:
+                            info['bbox']=[left,headers[0][1]-20,right,max(b[3] for b in used)]
+                            info['normalized_bbox']=normalize_bbox(info['bbox'],page)
+                        if not records and not context:info['warnings'].append('Строки для проверки не распознаны')
+                    else:
+                        info["warnings"].append("Не проверено: структура таблицы пока не сопоставлена с ВОР. Исходная сетка сохранена; таблица будет показана в отчёте охвата.")
                     continue
                 info["kind"] = "elements"
                 header = raw[header_index]
@@ -164,20 +197,27 @@ def extract_regions(data, filename, page_number, regions):
         if merged is None:
             merged = {**part, "tables": [], "records": [], "warnings": [], "regions": regions}
         merged["warnings"].extend(f"Зона {index}: {w}" for w in part["warnings"])
+        remap={};new_records=[]
         for table in part["tables"]:
             duplicate = next((t for t in merged["tables"]
                               if all(abs(a-b) < 2 for a,b in zip(t["bbox"], table["bbox"]))), None)
             if duplicate:
+                remap[table['id']]=duplicate['id']
                 duplicate["zones"].append(index)
                 continue
             old_id = table["id"]
             table["id"] = f"p{page_number}-t{len(merged['tables'])+1}"
+            remap[old_id]=table['id']
             table["zones"] = [index]
             merged["tables"].append(table)
             for record in records_by_table.get(old_id, []):
                 record["id"] = table["id"] + record["id"][len(old_id):]
                 record["table_id"] = table["id"]
                 merged["records"].append(record)
+                new_records.append(record)
+        for record in new_records:
+            for entry in record.get('source_parts',[])+record.get('elements',[]):
+                if entry.get('table_id') in remap:entry['table_id']=remap[entry['table_id']]
     return merged
 
 
@@ -209,14 +249,18 @@ def export_zip(result, data=None):
     buffer=io.BytesIO()
     with zipfile.ZipFile(buffer,"w",zipfile.ZIP_DEFLATED) as z:
         z.writestr("data.json",json.dumps(result,ensure_ascii=False,indent=2))
-        rows=[["Раздел","Подраздел","Тип","Наименование","Площадь","Ед.","Состав (исходный текст)","Примечание","Страница","Таблица","Замечания","Проверено"]]
-        elements=[["Раздел","Подраздел","Тип","Номер элемента","Элемент","Площадь типа","Ед.","Страница","ID строки"]]
+        rows=[["Раздел","Подраздел","Тип / марка","Наименование","Объём","Ед.","Состав (исходный текст)","Примечание","Страница","Таблица","Замечания","Проверено"]]
+        elements=[["Раздел","Подраздел","Тип","Номер элемента","Элемент","Объём позиции","Ед.","Страница","ID строки","Марка элемента","Количество элемента","Ед. элемента"]]
+        measurements=[['Раздел','Тип / марка','Показатель','Значение','Ед.','ID строки']]
         for r in result["records"]:
             rows.append([r["direction"],r["section"],r["type"],r["name"],r["area_raw"],r["unit"],r["composition"],r["note"],r["page"],r["table_id"],"; ".join(r["warnings"]),"Да" if r.get("reviewed") else "Нет"])
             for e in r["elements"]:
-                elements.append([r["direction"],r["section"],r["type"],e["number"],e["text"],r["area_raw"],r["unit"],r["page"],r["id"]])
+                elements.append([r["direction"],r["section"],r["type"],e["number"],e["text"],r["area_raw"],r["unit"],r["page"],r["id"],e.get('mark',''),e.get('quantity',''),e.get('unit','')])
+            for m in r.get('measurements',[{'label':'Объём','raw':r['area_raw'],'unit':r['unit']}]):
+                measurements.append([r['direction'],r['type'],m['label'],m['raw'],m['unit'],r['id']])
         z.writestr("types.csv",csv_bytes(rows))
         z.writestr("elements.csv",csv_bytes(elements))
+        z.writestr("measurements.csv",csv_bytes(measurements))
         for t in result["tables"]:
             z.writestr(f"tables/{t['id']}.csv",csv_bytes(t["rows"]))
             if data is not None:

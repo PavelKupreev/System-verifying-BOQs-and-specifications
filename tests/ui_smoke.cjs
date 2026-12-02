@@ -23,7 +23,7 @@ const {chromium}=require(process.argv[2]);
    const first=await page.evaluate(()=>checkReport.items[0]);
    if(first.quantities[1].delta!==-.04||first.composition.filter(c=>c.status==='match').length!==7)throw Error('Type 1.1 comparison failed');
    console.log(await page.locator('#checkStatus').textContent());
-   await page.locator('#checkResults details').first().locator('summary').click();
+   await page.locator('#checkResults > details[data-record-id]').first().locator('summary').click();
    await page.locator('.checksection').scrollIntoViewIfNeeded();
    await page.screenshot({path:'tmp/pdfs/check-review.png'});
    const download=page.waitForEvent('download');await page.locator('#checkExport').click();

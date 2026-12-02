@@ -1,0 +1,44 @@
+const {chromium}=require(process.argv[2]);
+const {spawn}=require('node:child_process');
+const fs=require('node:fs');
+(async()=>{
+ const server=spawn(process.argv[3],['-u','-c',"from app import Handler,ThreadingHTTPServer; s=ThreadingHTTPServer(('127.0.0.1',0),Handler); print(s.server_port,flush=True); s.serve_forever()"],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+ server.stderr.on('data',()=>{});
+ const port=await new Promise((resolve,reject)=>{server.stdout.once('data',b=>resolve(Number(b.toString().trim())));server.once('error',reject)});
+ let browser;
+ try{
+ browser=await chromium.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe'});
+ const page=await browser.newPage({viewport:{width:1500,height:1050}});const errors=[];
+ page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+port);
+ await page.locator('#file').setInputFiles(process.argv[4]);await page.waitForFunction(()=>ready&&!busy,null,{timeout:45000});
+ await page.locator('#selectAll').click();await page.waitForFunction(()=>!busy);
+ if(await page.evaluate(()=>JSON.stringify(regions))!=='[[0,0,1,1]]')throw Error('Full page not selected');
+ await page.locator('#extract').click();await page.waitForFunction(()=>result&&!busy,null,{timeout:80000});
+ await page.locator('#workbook').setInputFiles(process.argv[5]);await page.waitForFunction(()=>excelMeta&&!busy,null,{timeout:60000});
+ await page.locator('#compare').click();await page.waitForFunction(()=>checkReport&&!busy,null,{timeout:60000});
+ await page.locator('#checkResults > details[data-record-id]').first().locator('summary').click();
+ await page.locator('#checkResults > details[data-record-id]').first().locator('tr').filter({hasText:'Объём / D12'}).getByRole('button').click();
+ await page.waitForFunction(()=>selectedCell?.address==='D12'&&!busy,null,{timeout:30000});
+ await page.locator('#useSuggestion').click();await page.locator('#keepCellMark').uncheck();await page.locator('#cellSave').click();
+ await page.waitForFunction(()=>excelMeta.changes===1&&!busy);
+ await page.locator('#excelGrid td[data-cell="B12"]').click();
+ const previous=await page.locator('#cellValue').inputValue();await page.locator('#cellValue').fill(previous+' — проверено вручную');
+ await page.locator('#cellSave').click();await page.waitForFunction(()=>excelMeta.changes===2&&!busy);
+ await page.screenshot({path:'tmp/pdfs/excel-editor.png'});
+ await page.locator('#file').setInputFiles({name:'Следующий лист.pdf',mimeType:'application/pdf',buffer:fs.readFileSync(process.argv[4])});
+ await page.waitForFunction(()=>ready&&!busy,null,{timeout:45000});
+ if(await page.evaluate(()=>excelMeta.changes)!==2||!await page.evaluate(()=>workbookReady))throw Error('Workbook reset on PDF upload');
+ await page.locator('#extract').click();await page.waitForFunction(()=>result&&!busy,null,{timeout:80000});
+ for(const cb of await page.locator('[data-table]').all())await cb.uncheck();
+ const rawId=await page.evaluate(()=>result.tables.find(t=>t.kind==='raw').id);
+ await page.locator(`[data-table="${rawId}"]`).check();await page.locator('#compare').click();await page.waitForFunction(()=>!busy);
+ if(await page.evaluate(()=>checkReport.table_coverage[0].status)!=='unparsed')throw Error('Unsupported comparison not reported');
+ if(!await page.locator('#checkResults').textContent().then(s=>s.includes('Не проверена таблица')))throw Error('Coverage warning missing');
+ if(await page.evaluate(()=>excelMeta.changes)!==2)throw Error('Edits lost after error');
+ const download=page.waitForEvent('download',{timeout:60000});await page.locator('#excelDownload').click();await (await download).saveAs('tmp/pdfs/session-final.xlsx');
+ await page.waitForFunction(()=>!busy);await page.reload();await page.waitForFunction(()=>excelMeta&&!busy);
+ if(await page.evaluate(()=>excelMeta.changes)!==2)throw Error('Reload lost session');
+ if(errors.length)throw Error(errors.join(';'));
+ console.log('Full-page selection, 2 edits, PDF replacement, unsupported comparison, XLSX download and reload: OK');
+ }finally{if(browser)await browser.close();server.kill()}
+})().catch(e=>{console.error(e);process.exit(1)});
