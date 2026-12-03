@@ -54,9 +54,10 @@ def read_vor(data, overrides=None):
                     continue
                 if cols is None:continue
                 first=compact(str(row[0].value or ''))
-                type_match=re.match(r'^Тип\s+(?:отделки\s+)?([^\s(]+)',first,re.I)
+                type_match=re.search(r'\bТип\s+(?:отделки\s+)?([^\s(]+)',first,re.I)
                 if type_match:
                     group=None
+                    if type_match.start():direction=direction_name(first[:type_match.start()])
                     if not direction:continue
                     area_match=re.search(r'\(([\d\s.,]+)\s*м[²2]',first)
                     group={'sheet':sheet.title,'header_row':row[0].row,'header_cell':row[0].coordinate,
@@ -64,6 +65,10 @@ def read_vor(data, overrides=None):
                            'header_area':number(area_match[1]) if area_match else None,'works':[]}
                     groups.append(group);continue
                 text=row[cols['text']].value
+                if isinstance(text,str) and not row[cols['quantity']].value and (cols['unit'] is None or not row[cols['unit']].value) and len(text)<100:
+                    detected=direction_name(text)
+                    if detected in ('Отливы','Воронки','Водосточные трубы','Металлические лестницы','Вертикальные лестницы'):
+                        direction=detected;group=None;section='';continue
                 if first and not text:
                     group=None
                     if norm(first).strip('.')=='полы':direction='Полы';section=''
@@ -90,7 +95,7 @@ def read_vor(data, overrides=None):
                 elif unit:
                     parent=assembly_header(text)
                     groups.append({'sheet':sheet.title,'header_row':cell.row,'header_cell':row[0].coordinate,
-                        'direction':direction,'section':section,'type':parent['mark'] if parent else row_mark(text),
+                        'direction':direction,'section':section,'type':parent['mark'] if parent else row_mark(text,direction),
                         'name':text,'header_area':None,'record_kind':'assembly' if parent else 'product',
                         'assembly':parent,'works':[work]})
             if cols is None:warnings.append(f'Лист «{sheet.title}»: не найдены заголовки ВОР, лист не проверен')
@@ -180,7 +185,10 @@ def compare(result, workbook, tolerance=0, exclude_all_structural=False):
             'rules':{'exclude_all_structural':exclude_all_structural,'foundation_floor_excluded':True},
             'pdf_filename':result['filename'],'unmatched_excel':[]}
     used=set()
+    product_counts=Counter((r['direction'],mark_key(r['type'])) for r in result['records'] if r.get('record_kind')=='product' and r.get('has_mark'))
     for record in result['records']:
+        if record.get('record_kind')=='product' and product_counts[(record['direction'],mark_key(record['type']))]>1:
+            record={**record,'warnings':record['warnings']+['Марка повторяется в PDF: проверьте варианты размеров и количество; автоисправление отключено']}
         if record.get('record_kind') in ('product','assembly'):
             from generic_check import compare_record
             item,indices=compare_record(record,workbook['groups'],tolerance)

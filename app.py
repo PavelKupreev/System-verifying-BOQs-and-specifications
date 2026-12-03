@@ -16,6 +16,8 @@ from corrections import attach_plans
 
 from extractor import extract_pdf, extract_regions, export_zip, image_bytes, number, split_elements, page_count
 from table_schema import schema_records, direction as direction_name
+from templates import read_templates, save_template, resolve_template, auto_apply_templates, apply_settings
+from pdf_batch import source_page, identify, accumulate, export_batch
 
 TOKEN = secrets.token_urlsafe(32)
 SESSION = {}
@@ -60,7 +62,7 @@ def prepared_result(args):
         result["records"]=[r for r in result["records"] if r["table_id"] in ids]
         for r in result['records']:
             if any(p['table_id'] not in ids for p in r.get('source_parts',[])):
-                r['warnings'].append('Конструкция продолжается в другой таблице: выберите все её колонки для полной проверки')
+                r['warnings'].append('Есть связанные данные в другой таблице: выберите все таблицы конструкции для полной проверки')
     return result
 
 
@@ -101,11 +103,19 @@ class Handler(BaseHTTPRequestHandler):
                     if not body.startswith(b"%PDF-"):
                         raise ValueError("Выберите PDF-файл")
                     count=bounded(page_count,body,timeout=30)
+                    append=self.headers.get('X-Append')=='1'
+                    files=list(SESSION.get('pdf_files',[])) if append else []
+                    pages=list(SESSION.get('pdf_pages',[])) if append else []
+                    if sum(len(f['data']) for f in files)+len(body)>300*1024*1024:raise ValueError('Общий размер PDF превышает 300 МБ')
+                    filename=Path(unquote(self.headers.get('X-Filename','document.pdf'))).name
+                    pages.extend({'file':len(files),'filename':filename,'page':p} for p in range(1,count+1))
+                    files.append({'filename':filename,'data':body})
+                    SESSION.update(pdf_files=files,pdf_pages=pages)
                     SESSION.pop('result',None)
                     SESSION.pop('report',None)
                     SESSION.pop('compare_input',None)
                     SESSION.update(data=body,filename="document.pdf",count=count)
-                    return self.payload({"pages":count})
+                    return self.payload({"pages":len(pages),'sources':pages})
                 if self.path=="/api/workbook":
                     sheets,workbook=bounded(load_excel,body,timeout=45)
                     excel=ExcelSession(body,Path(unquote(self.headers.get('X-Filename','workbook.xlsx'))).name,sheets)
@@ -120,17 +130,42 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path.startswith('/api/excel/'):
                     excel=SESSION.get('excel')
                     if excel is None:raise ValueError('Сначала загрузите Excel')
+                    if self.path in ('/api/excel/accept','/api/excel/clear-service'):
+                        from review_state import accept, clear
+                        if args.get('revision')!=excel.revision:raise ValueError('Книга изменилась. Обновите проверку.')
+                        report=SESSION.get('report');context=SESSION.get('compare_input')
+                        candidate=copy.deepcopy(excel)
+                        if self.path.endswith('/accept'):
+                            if not report or report.get('revision')!=excel.revision:raise ValueError('Сначала выполните актуальную проверку')
+                            item=next((i for i in report['items'] if i['pdf']['id']==args.get('record_id')),None)
+                            if not item or item['status'] not in ('review','difference'):raise ValueError('Предупреждение не найдено')
+                            accept(candidate,item)
+                        else:
+                            clear(candidate)
+                            from review_notes import clear as clear_notes
+                            clear_notes(candidate)
+                        updated=None
+                        if report and context:
+                            candidate.groups=bounded(read_vor,candidate.original,candidate.patches,timeout=30)
+                            updated=bounded(compare,context,candidate.groups,report['tolerance'],report['rules']['exclude_all_structural'],timeout=30)
+                            candidate.annotate(updated);attach_plans(updated,candidate)
+                        else:candidate.suppress_notes_once=False
+                        SESSION['excel']=candidate;SESSION['report']=updated
+                        return self.payload({'excel':candidate.meta(),'report':updated})
                     if self.path=='/api/excel/view':
                         return self.payload(excel.view(args['sheet'],args.get('start',1),args.get('count',50),args.get('section'),bool(args.get('whole_section',False))))
-                    if self.path=='/api/excel/auto':
+                    if self.path in ('/api/excel/auto','/api/excel/auto-all'):
                         report=SESSION.get('report');context=SESSION.get('compare_input')
                         if not report or not context:raise ValueError('Сначала выполните проверку')
                         if args.get('revision')!=excel.revision or report.get('revision')!=excel.revision:
                             raise ValueError('Результат проверки устарел. Повторите проверку перед автоисправлением.')
-                        item=next((i for i in report['items'] if i['pdf']['id']==args.get('record_id')),None)
-                        if not item:raise ValueError('Блок проверки не найден')
-                        plan=item['auto_plan']
-                        if not plan['changes']:raise ValueError('В этом блоке нет однозначных численных исправлений')
+                        if self.path.endswith('/auto-all'):
+                            plan=report['bulk_plan']
+                        else:
+                            item=next((i for i in report['items'] if i['pdf']['id']==args.get('record_id')),None)
+                            if not item:raise ValueError('Блок проверки не найден')
+                            plan=item['auto_plan']
+                        if not plan['changes']:raise ValueError('Нет однозначных автоматических исправлений. Посмотрите пояснения в отчёте.')
                         candidate=copy.deepcopy(excel)
                         candidate.apply_plan(plan)
                         candidate.groups=bounded(read_vor,candidate.original,candidate.patches,timeout=30)
@@ -144,13 +179,26 @@ class Handler(BaseHTTPRequestHandler):
                         patch=args.get('patch')
                         if self.path.endswith('/revert'):
                             patch=excel.sheet(args['sheet'])['cells'].get(args['cell'],{'kind':'blank','value':None})
-                        excel.edit(args['sheet'],args['cell'],patch,bool(args.get('keep_mark',True)))
+                        excel.edit(args['sheet'],args['cell'],patch,keep_mark=False,manual=True)
                         SESSION.pop('report',None)
                         return self.payload(excel.meta())
                     if self.path=='/api/excel/download':
-                        output=bounded(export_excel,excel.original,excel.patches,excel.marks,bool(args.get('include_marks',True)),timeout=45)
+                        output=bounded(export_excel,excel.original,excel.export_patches(),excel.marks,bool(args.get('include_marks',True)),timeout=45)
                         return self.send(output,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',filename='VOR-final.xlsx')
                     raise ValueError('Неизвестная операция с Excel')
+                if self.path=='/api/templates/list':
+                    return self.payload({'templates':read_templates()})
+                if self.path in ('/api/templates/save','/api/templates/load'):
+                    current=SESSION.get('result',{})
+                    table=next((t for t in current.get('tables',[]) if t['id']==args.get('table_id')),None)
+                    if table is None:raise ValueError('Сначала выберите извлечённую таблицу PDF')
+                    if self.path.endswith('/save'):
+                        settings=args['settings'];excel=SESSION.get('excel')
+                        if not excel or settings.get('direction') not in excel.meta()['directions']:raise ValueError('Выберите раздел из загруженной ВОР')
+                        return self.payload({'templates':save_template(args.get('name',''),settings,table['rows'])})
+                    template=next((t for t in read_templates() if t['name']==args.get('name')),None)
+                    if template is None:raise ValueError('Шаблон не найден')
+                    return self.payload(resolve_template(template,table['rows']))
                 if "data" not in SESSION:
                     raise ValueError("Сначала загрузите PDF")
                 if self.path=='/api/table/map':
@@ -158,22 +206,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not result:raise ValueError('Сначала извлеките таблицы')
                     table=next((t for t in result['tables'] if t['id']==args.get('table_id')),None)
                     if table is None:raise ValueError('Таблица не найдена')
-                    count=max(map(len,table['rows']))
-                    header=int(args['header'])-1;name=int(args['name']);mark=int(args['mark']);volume=int(args['volume']);note=int(args.get('note',-1))
-                    if not 0<=header<len(table['rows'])-1 or any(not 0<=c<count for c in (name,volume)) or not -1<=mark<count or not -1<=note<count:
-                        raise ValueError('Проверьте номера строки заголовков и столбцов')
-                    if len({name,volume,mark} if mark>=0 else {name,volume})!=(3 if mark>=0 else 2):raise ValueError('Выберите разные столбцы')
-                    unit=str(args.get('unit','')).strip()
-                    if not unit:raise ValueError('Укажите единицу объёма')
-                    table['schema_override']={'header':header,'name':name,'mark':mark if mark>=0 else None,'note':note if note>=0 else None,'designation':None,'unit':None,
-                                              'measures':{volume:('Объём',unit)},'layers':bool(args.get('layers'))}
-                    table['direction_override']=direction_name(args.get('direction') or table['title'])
-                    table['warnings']=[]
-                    page=next(p for p in result['pages'] if p['number']==table['page'])
-                    x,y=page['bbox'][:2]
-                    records=schema_records(table,table['row_boxes'],lambda b:[(b[0]-x)/page['width'],(b[1]-y)/page['height'],(b[2]-x)/page['width'],(b[3]-y)/page['height']])
-                    if not records:raise ValueError('По выбранным столбцам строки не распознаны. Проверьте настройки и границы таблицы.')
-                    result['records']=[r for r in result['records'] if r['table_id']!=table['id']]+records
+                    excel=SESSION.get('excel')
+                    if not excel or args.get('direction') not in excel.meta()['directions']:raise ValueError('Выберите раздел из загруженной ВОР')
+                    apply_settings(result,table['id'],args)
                     SESSION['result']=result;SESSION.pop('report',None);SESSION.pop('compare_input',None)
                     return self.payload(result)
                 if self.path=="/api/compare":
@@ -196,21 +231,26 @@ class Handler(BaseHTTPRequestHandler):
                     if 'report' not in SESSION:raise ValueError('Сначала запустите проверку')
                     return self.send(report_csv(SESSION['report']),'text/csv; charset=utf-8',filename='comparison.csv')
                 if self.path=="/api/extract":
+                    virtual_page=int(args.get('page',1));data,ref=source_page(SESSION,virtual_page)
                     if args.get("regions") is not None:
-                        result=bounded(extract_regions,SESSION["data"],args.get("filename","document.pdf"),
-                                               int(args.get("page",1)),args["regions"],timeout=60)
+                        result=bounded(extract_regions,data,ref['filename'],ref['page'],args["regions"],timeout=60)
                     else:
-                        result=bounded(extract_pdf,SESSION["data"],args.get("filename","document.pdf"),
-                                       [int(args.get("page",1))],args.get("region"),timeout=60)
+                        result=bounded(extract_pdf,data,ref['filename'],[ref['page']],args.get("region"),timeout=60)
+                    excel=SESSION.get('excel')
+                    result=auto_apply_templates(result,excel.meta()['directions'] if excel else None)
+                    result=identify(result,virtual_page,ref)
+                    result=accumulate(SESSION.get('result') if args.get('accumulate') else None,result,virtual_page)
                     SESSION["result"]=result
+                    SESSION.pop('report',None);SESSION.pop('compare_input',None)
                     return self.payload(result)
                 if self.path=="/api/image":
-                    return self.send(bounded(image_bytes,SESSION["data"],int(args.get("page",1)),args.get("bbox"),6500,timeout=30),"image/png")
+                    data,ref=source_page(SESSION,int(args.get('page',1)))
+                    return self.send(bounded(image_bytes,data,ref['page'],args.get("bbox"),6500,timeout=30),"image/png")
                 if self.path=="/api/export":
                     if "result" not in SESSION:
                         raise ValueError("Сначала извлеките таблицы")
                     result=prepared_result(args)
-                    return self.send(bounded(export_zip,result,SESSION["data"],timeout=60),"application/zip",filename="pdf-tables.zip")
+                    return self.send(bounded(export_batch,result,SESSION['pdf_files'],SESSION['pdf_pages'],timeout=60),"application/zip",filename="pdf-tables.zip")
                 self.payload({"error":"Не найдено"},404)
         except TimeoutError as exc:
             self.payload({'error':str(exc)},504)

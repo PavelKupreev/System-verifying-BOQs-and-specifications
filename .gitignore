@@ -2,3 +2,5 @@ __pycache__/
 .venv/
 tmp/
 output/
+data/table_templates.json
+data/table_templates.tmp

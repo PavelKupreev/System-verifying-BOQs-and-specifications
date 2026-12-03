@@ -44,6 +44,7 @@ def replacements(source,target):
 
 def plan_for_item(item,excel):
     plan={'changes':[],'skipped':[]}
+    if item.get('accepted'):return plan
     group=item.get('group')
     if not group:return plan
     if item['pdf'].get('record_kind')=='assembly':
@@ -122,4 +123,28 @@ def plan_for_item(item,excel):
 def attach_plans(report,excel):
     report['revision']=excel.revision
     for item in report['items']:item['auto_plan']=plan_for_item(item,excel)
+    report['bulk_plan']=combine_plans(report)
     return report
+
+
+def combine_plans(report):
+    """Deduplicate identical edits; skip whole items with conflicting shared cells."""
+    proposals={};owners={};skipped=[];blocked=set()
+    for i,item in enumerate(report['items']):
+        plan=item['auto_plan'];group=item.get('group')
+        label=item['pdf'].get('type',item['pdf']['id'])
+        skipped.extend(label+': '+s for s in plan['skipped'])
+        if item['status']!='match' and not plan['changes'] and not plan['skipped']:skipped.append(label+': нет однозначного автоматического исправления; требуется ручная проверка')
+        if group:
+            cells={q['cell'] for q in item['quantities']}|{c['excel']['text_cell'] for c in item['composition'] if c.get('excel')}
+            for cell in cells:owners.setdefault((group['sheet'],cell),set()).add(i)
+        for change in plan['changes']:proposals.setdefault((change['sheet'],change['cell']),[]).append((i,change))
+    for cell,entries in proposals.items():
+        proposed={i for i,c in entries}
+        if any(c['after']!=entries[0][1]['after'] or c['before']!=entries[0][1]['before'] for i,c in entries) or owners.get(cell,set())-proposed:
+            blocked.update(proposed);skipped.append(f'{cell[0]}!{cell[1]}: противоречивые или пересекающиеся проверки; связанные исправления пропущены')
+    changes={}
+    for entries in proposals.values():
+        for i,change in entries:
+            if i not in blocked:changes[(change['sheet'],change['cell'])]=change
+    return {'changes':list(changes.values()),'skipped':list(dict.fromkeys(skipped))}

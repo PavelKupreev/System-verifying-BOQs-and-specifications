@@ -54,6 +54,9 @@ def normalize_bbox(bbox, page):
 
 
 def extract_pdf(data: bytes, filename="document.pdf", page_numbers=None, region=None):
+    from facade_pdf import read_facade
+    facade=read_facade(data,filename,page_numbers,region)
+    if facade is not None:return facade
     result = {"schema_version": 1, "filename": Path(filename).name,
               "sha256": hashlib.sha256(data).hexdigest(), "tables": [], "records": [],
               "pages": [], "warnings": [], "settings": SETTINGS}
@@ -80,9 +83,33 @@ def extract_pdf(data: bytes, filename="document.pdf", page_numbers=None, region=
             # Reading order: columns on this landscape sheet have a shared top.
             found.sort(key=lambda t: (round(t.bbox[1]/10), t.bbox[0]))
             extracted = [(t, t.extract(x_tolerance=2, y_tolerance=3)) for t in found]
+            # The sheet border can join distant specification columns into one grid.
+            # Re-extract each repeated header within its own horizontal bounds.
+            expanded=[]
+            for t,rows in extracted:
+                split=False
+                for ri,row in enumerate(rows[:8]):
+                    if not any('витраж' in compact(v).lower() for r in rows[:2] for v in r if v):break
+                    starts=[i for i,v in enumerate(row) if compact(v)=='Марка']
+                    if len(starts)<2:continue
+                    for start in starts:
+                        end=next((j for j in range(start+1,len(row)) if compact(row[j]) in ('Описание','Примечание')),None)
+                        if end is None:continue
+                        cells=[c for c in t.rows[ri].cells[start:end+1] if c]
+                        left=min(c[0] for c in cells);right=max(c[2] for c in cells);top=min(c[1] for c in cells)
+                        crop=working.crop((left,max(working.bbox[1],top-25),right,working.bbox[3]))
+                        parts=[(p,p.extract(x_tolerance=2,y_tolerance=3)) for p in crop.find_tables(SETTINGS)]
+                        parts=[p for p in parts if layout(p[1])]
+                        if parts:expanded.extend(parts);split=True
+                    if split:break
+                if not split:expanded.append((t,rows))
+            extracted=expanded
             def order(pair):
                 t,rows=pair; schema=layout(rows)
                 cells=[c for c in t.rows[schema['header']].cells if c] if schema else []
+                if any('витраж' in compact(v).lower() for row in rows[:2] for v in row if v):
+                    markcell=t.rows[schema['header']].cells[schema['mark']] if schema and schema['mark'] is not None else None
+                    return (-1,markcell[0] if markcell else t.bbox[0])
                 return (round((cells[0][1] if cells else t.bbox[1])/50),min(c[0] for c in cells) if cells else t.bbox[0])
             extracted.sort(key=order)
             context={}
@@ -94,6 +121,14 @@ def extract_pdf(data: bytes, filename="document.pdf", page_numbers=None, region=
                 titles=[compact(v) for v in raw[0] if v and re.search(r'экспликация|ведомость|спецификация|перечень',v,re.I) and len(v)<250]
                 if titles:title=re.sub(r'^\d+\s+','',min(titles,key=len))
                 known = re.search(r"экспликация|ведомость|спецификация|перечень", title, re.I)
+                if not known and layout(raw):
+                    schema=layout(raw)
+                    cells=[c for c in table.rows[schema['header']].cells if c]
+                    top=min(c[1] for c in cells)
+                    if top>page.bbox[1]:
+                        above=page.crop((min(c[0] for c in cells),max(page.bbox[1],top-45),max(c[2] for c in cells),top)).extract_text() or ''
+                        heading=next((line for line in above.splitlines() if re.search(r'экспликация|ведомость|спецификация|перечень',line,re.I)),None)
+                        if heading:title=compact(heading);known=True
                 if not known and not layout(raw) and not region:
                     continue  # drawing grids and title block
                 if not known and not layout(raw) and any(b[0]-2 <= table.bbox[0] and b[1]-2 <= table.bbox[1]
@@ -177,6 +212,8 @@ def extract_pdf(data: bytes, filename="document.pdf", page_numbers=None, region=
                     bbox = [header_cells[0][0],table.bbox[1],header_cells[-1][2],max(c[3] for c in body_bounds)]
                     info["bbox"] = bbox
                     info["normalized_bbox"] = normalize_bbox(bbox,page)
+            from table_schema import link_diagrams
+            link_diagrams(result,n,lambda b:normalize_bbox(b,page))
             if not any(t["page"]==n for t in result["tables"]):
                 result["warnings"].append(f"Страница {n}: подходящие таблицы не найдены. Попробуйте выделить область вручную.")
     return result

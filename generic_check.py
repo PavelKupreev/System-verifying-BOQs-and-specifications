@@ -11,8 +11,15 @@ def description(source,target,element=1):
     # Preserve dimension order: 500x1000x180 and 1000x500x180 require review.
     dims=lambda s:[re.sub(r'\s+','',m).replace('х','x').replace('×','x').replace(',','.') for m in re.findall(r'\d+(?:[.,]\d+)?(?:\s*[хx×]\s*\d+(?:[.,]\d+)?){1,3}',key(s))]
     dimension_difference=any(d not in dims(target['text']) for d in dims(source))
-    status='difference' if missing or dimension_difference else ('match' if score>=.85 else 'review')
+    fire=lambda s:set(re.findall(r'\bEI(?:S)?\s*\d+',s,re.I))
+    fire_difference={re.sub(r'\s+','',v).upper() for v in fire(source)}-{re.sub(r'\s+','',v).upper() for v in fire(target['text'])}
+    contradictions=[]
+    for left,right in [('левая','правая'),('левый','правый'),('однопольная','двупольная'),('глухая','остекленная')]:
+        if (left in key(source) and right in key(target['text']) and left not in key(target['text'])) or (right in key(source) and left in key(target['text']) and right not in key(target['text'])):contradictions.append(left+'/'+right)
+    status='difference' if missing or dimension_difference or fire_difference or contradictions else ('match' if score>=.85 else 'review')
     message=('Отличаются числовые характеристики или размеры: '+', '.join(sorted(missing))) if status=='difference' else ('Описание сопоставлено по ключевым словам и числам' if status=='match' else 'Описание отличается или совпало неполностью — проверьте вручную')
+    if fire_difference:message+='; огнестойкость: '+', '.join(sorted(fire_difference))
+    if contradictions:message+='; исполнение: '+', '.join(contradictions)
     return {'element':element,'pdf':source,'excel':target,'excel_component':target['text'],'status':status,
             'message':message,'score':score,'ambiguous':False}
 
@@ -29,8 +36,8 @@ def quantity(entry,expected,unit,tolerance,label):
 
 
 def embedded_components(work):
-    # Only line-leading marks delimit components, not model names in the description.
-    pattern=r'(?m)^\s*([А-ЯA-Z]{2,6}(?:[-–—][\w.*-]+)?)(?=\s)\s+'
+    # Components start on a new line or after the wide spacing used in the VOR.
+    pattern=r'(?m)(?:^\s*|[ \t]{2,})((?:ПК|ССП|СП|ВР|ДП|ПВ)[А-ЯA-Z]*(?:[-–—][\w.*-]+)?)(?=\s)\s+'
     matches=list(re.finditer(pattern,work['text']))
     result=[]
     for i,m in enumerate(matches):
